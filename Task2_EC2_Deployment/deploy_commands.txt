@@ -1,0 +1,104 @@
+
+# ======================================
+# TASK 2 - EC2 DEPLOYMENT
+# ======================================
+
+# 1. Connect to Ubuntu EC2
+
+ssh -i your-key.pem ubuntu@YOUR_EC2_PUBLIC_IP
+
+# 2. Update packages
+
+sudo apt update
+sudo apt upgrade -y
+
+# 3. Install Docker
+
+sudo apt install -y ca-certificates curl git
+
+sudo install -m 0755 -d /etc/apt/keyrings
+
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+-o /etc/apt/keyrings/docker.asc
+
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+echo \
+"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
+$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}") stable" | \
+sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+
+sudo apt install -y docker-ce docker-ce-cli containerd.io \
+docker-buildx-plugin docker-compose-plugin
+
+sudo systemctl enable docker
+sudo systemctl start docker
+
+# 4. Verify Docker
+
+sudo docker --version
+sudo docker compose version
+
+# 5. Clone the project
+
+git clone YOUR_GITHUB_REPOSITORY_URL
+
+cd YOUR_REPOSITORY/JWT-folder/Day5/Task1_Containerise_RAG
+
+# 6. Create production environment file
+
+nano .env
+
+# Add real production values:
+# POSTGRES_DB=rag_production
+# POSTGRES_USER=rag_user
+# POSTGRES_PASSWORD=YOUR_STRONG_PASSWORD
+# JWT_SECRET=YOUR_RANDOM_SECRET
+# ADMIN_USERNAME=admin
+# ADMIN_PASSWORD=YOUR_STRONG_ADMIN_PASSWORD
+# DATABASE_URL=postgresql+psycopg://rag_user:YOUR_STRONG_PASSWORD@postgres:5432/rag_production
+# QDRANT_URL=http://qdrant:6333
+# REDIS_URL=redis://redis:6379/0
+
+# 7. Build and deploy
+
+sudo docker compose up -d --build
+
+# 8. Check containers
+
+sudo docker compose ps
+
+# 9. Check logs
+
+sudo docker compose logs --tail=100
+
+# 10. Test health from EC2
+
+curl http://localhost:8000/health
+
+# 11. Test health from your laptop
+
+curl http://YOUR_EC2_PUBLIC_IP:8000/health
+
+# 12. Login from your laptop
+
+curl -X POST http://YOUR_EC2_PUBLIC_IP:8000/auth/login \
+-H "Content-Type: application/json" \
+-d '{"username":"admin","password":"YOUR_STRONG_ADMIN_PASSWORD"}'
+
+# 13. Copy the returned access token and test a question
+
+curl -X POST http://YOUR_EC2_PUBLIC_IP:8000/ask \
+-H "Content-Type: application/json" \
+-H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
+-d '{"question":"How many casual leave days are available annually?"}'
+
+# 14. Monitor worker
+
+sudo docker compose logs -f worker
+
+# 15. Stop services if needed
+
+sudo docker compose down

@@ -1,0 +1,674 @@
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+echo "Updating Ubuntu packages..."
+sudo apt-get update
+sudo apt-get upgrade -y
+
+echo "Installing deployment prerequisites..."
+sudo apt-get install -y \
+    git \
+    curl \
+    ca-certificates \
+    openssl \
+    python3 \
+    awscli \
+    docker.io \
+    docker-compose-v2
+
+echo "Starting Docker..."
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+
+echo "Checking installation..."
+docker --version
+docker compose version
+git --version
+aws --version
+
+echo
+echo "Server setup complete."
+echo "Log out and reconnect before using Docker without sudo."
+
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Billing metrics are published in us-east-1.
+AWS_REGION="us-east-1"
+THRESHOLD="${1:-10}"
+SNS_TOPIC_ARN="${SNS_TOPIC_ARN:-}"
+
+if [[ -z "$SNS_TOPIC_ARN" ]]; then
+    echo "Set SNS_TOPIC_ARN to an existing email notification topic."
+    exit 1
+fi
+
+aws cloudwatch put-metric-alarm \
+    --alarm-name "Day5-RAG-Billing-Alarm" \
+    --alarm-description "Alert when estimated AWS charges exceed the threshold." \
+    --namespace "AWS/Billing" \
+    --metric-name "EstimatedCharges" \
+    --dimensions Name=Currency,Value=USD \
+    --statistic Maximum \
+    --period 21600 \
+    --evaluation-periods 1 \
+    --threshold "$THRESHOLD" \
+    --comparison-operator GreaterThanOrEqualToThreshold \
+    --alarm-actions "$SNS_TOPIC_ARN" \
+    --region "$AWS_REGION"
+
+echo "Billing alarm configured."
+echo "Threshold: USD $THRESHOLD"
+echo "Region: $AWS_REGION"
+
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+OUTPUT="${1:-outputs/manual_timing.txt}"
+
+echo "Enter measured deployment times in seconds."
+read -r -p "Server ready: " SERVER
+read -r -p "Git update: " GIT
+read -r -p "Images built and stack started: " BUILD
+read -r -p "Health verification: " HEALTH
+
+TOTAL=$((SERVER + GIT + BUILD + HEALTH))
+
+mkdir -p "$(dirname "$OUTPUT")"
+
+{
+    echo "RAG COLD-START TIMING"
+    echo "Date: $(date -Is)"
+    echo "Server ready: ${SERVER}s"
+    echo "Git update: ${GIT}s"
+    echo "Images built and stack started: ${BUILD}s"
+    echo "Health verification: ${HEALTH}s"
+    echo "Total cold-start: ${TOTAL}s"
+    echo "Under 10 minutes: $([[ $TOTAL -lt 600 ]] && echo YES || echo NO)"
+} | tee "$OUTPUT"
+
+
+name: Deploy RAG to EC2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Day5/Task1_Containerise_RAG/**"
+      - "Day5/Task4_Cold_Start/**"
+
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy on EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_DEPLOY_PATH: ${{ secrets.EC2_DEPLOY_PATH }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/day5-rag-key
+          chmod 600 ~/.ssh/day5-rag-key
+
+          ssh -o StrictHostKeyChecking=accept-new \
+            -i ~/.ssh/day5-rag-key \
+            "$EC2_USER@$EC2_HOST" \
+            "cd '$EC2_DEPLOY_PATH' && git pull --ff-only origin main && bash Day5/Task4_Cold_Start/deploy.sh"
+
+Cold-Start Deployment Timing Report
+Objective
+Deploy the RAG application from a fresh EC2 server and verify that the public health endpoint works in under 10 minutes.
+
+Timing Breakdown
+Phase	Target	Actual
+Server ready	2 min	Pending
+Git update	30 sec	Pending
+Images built and stack started	4 min	Pending
+Health verification	1 min	Pending
+Other setup	30 sec	Pending
+Total	Under 10 min	Pending
+Deployment Evidence
+EC2 instance ID:
+
+Instance type:
+
+AWS region:
+
+Git commit:
+
+Docker version:
+
+Deployment date:
+
+Public URL:
+
+Health response:
+
+Timing report file:
+
+Optimisation Activities
+Use smaller base images.
+
+Pin and pre-install Python dependencies.
+
+Reuse Docker build cache when available.
+
+Avoid unnecessary package installation.
+
+Pre-bake dependencies into an AMI for repeat deployments, if permitted.
+
+Result
+Cold-start deployment time: Pending
+
+Under 10 minutes: Pending
+
+Notes
+Do not enter estimated times as measured results. Record the actual deployment timings and retain terminal output and screenshots as evidence.
+
+
+Task4 – Cold-Start Deployment
+Objective
+Automate RAG application deployment and measure cold-start time from a fresh EC2 server.
+
+Files
+deploy.sh – Main deployment automation.
+
+scripts/setup_server.sh – Ubuntu and Docker setup.
+
+scripts/setup_billing_alarm.sh – CloudWatch billing alarm.
+
+scripts/record_timing.sh – Manual timing recorder.
+
+.github/workflows/deploy.yml – GitHub Actions deployment.
+
+timing_report.md – Timing evidence.
+
+outputs/ – Deployment logs and timing reports.
+
+Deployment
+Run on a fresh Ubuntu EC2 instance after cloning the repository:
+
+bash Day5/Task4_Cold_Start/scripts/setup_server.sh
+Reconnect to SSH, then run:
+
+cd YOUR_REPOSITORY
+bash Day5/Task4_Cold_Start/deploy.sh
+Validation
+Confirm the public /health endpoint returns HTTP 200.
+
+Submission
+Submit deployment script, timing breakdown, CloudWatch evidence, billing alarm evidence and demo screenshots.
+
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# --------------------------------------------------
+# RAG APPLICATION - COLD START DEPLOYMENT
+# --------------------------------------------------
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${REPO_ROOT:-$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || pwd)}"
+
+BRANCH="${BRANCH:-main}"
+AWS_REGION="${AWS_REGION:-ap-south-1}"
+LOG_GROUP="${LOG_GROUP:-/rag/production}"
+HEALTH_URL="${HEALTH_URL:-http://localhost/health}"
+RAG_DIR="${RAG_DIR:-}"
+
+START_TIME=$(date +%s)
+
+log() {
+    echo "[$(date '+%F %T')] $*"
+}
+
+fail() {
+    log "ERROR: $*"
+    exit 1
+}
+
+elapsed() {
+    echo "$(( $(date +%s) - START_TIME ))"
+}
+
+# --------------------------------------------------
+# 1. LOCATE RAG PROJECT
+# --------------------------------------------------
+
+log "Locating RAG project..."
+
+if [[ -z "$RAG_DIR" ]]; then
+
+    COMPOSE_PATH=$(find "$REPO_ROOT" \
+        -type f \
+        -name docker-compose.yml \
+        -path '*/Task1_Containerise_RAG/*' \
+        -print -quit)
+
+    [[ -n "$COMPOSE_PATH" ]] \
+        || fail "Task1_Containerise_RAG/docker-compose.yml not found"
+
+    RAG_DIR="$(dirname "$COMPOSE_PATH")"
+
+fi
+
+[[ -f "$RAG_DIR/docker-compose.yml" ]] \
+    || fail "Docker Compose file missing: $RAG_DIR"
+
+log "Repository: $REPO_ROOT"
+log "RAG directory: $RAG_DIR"
+
+# --------------------------------------------------
+# 2. SERVER PREPARATION
+# --------------------------------------------------
+
+SERVER_START=$(date +%s)
+
+if ! command -v docker >/dev/null 2>&1; then
+
+    log "Installing Docker..."
+
+    sudo apt-get update
+
+    sudo apt-get install -y \
+        docker.io \
+        docker-compose-v2 \
+        curl \
+        git \
+        openssl
+
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+
+    sudo apt-get update
+    sudo apt-get install -y docker-compose-v2
+
+fi
+
+sudo systemctl enable --now docker
+
+docker info >/dev/null 2>&1 \
+    || fail "Docker daemon is unavailable"
+
+SERVER_SECONDS=$(( $(date +%s) - SERVER_START ))
+
+log "Server preparation: ${SERVER_SECONDS}s"
+
+# --------------------------------------------------
+# 3. GIT UPDATE
+# --------------------------------------------------
+
+GIT_START=$(date +%s)
+
+git -C "$REPO_ROOT" fetch origin "$BRANCH"
+
+git -C "$REPO_ROOT" checkout "$BRANCH"
+
+git -C "$REPO_ROOT" pull --ff-only origin "$BRANCH"
+
+GIT_SECONDS=$(( $(date +%s) - GIT_START ))
+
+log "Git update: ${GIT_SECONDS}s"
+
+# Recalculate project location after Git update.
+
+COMPOSE_PATH=$(find "$REPO_ROOT" \
+    -type f \
+    -name docker-compose.yml \
+    -path '*/Task1_Containerise_RAG/*' \
+    -print -quit)
+
+[[ -n "$COMPOSE_PATH" ]] \
+    || fail "RAG Compose file not found after Git update"
+
+RAG_DIR="$(dirname "$COMPOSE_PATH")"
+
+cd "$RAG_DIR"
+
+# --------------------------------------------------
+# 4. ENVIRONMENT CONFIGURATION
+# --------------------------------------------------
+
+ENV_START=$(date +%s)
+
+if [[ ! -f .env ]]; then
+
+    [[ -f .env.example ]] \
+        || fail ".env.example is missing"
+
+    cp .env.example .env
+
+    read -r -p "Admin username: " ADMIN_USERNAME
+
+    read -r -s -p "Admin password: " ADMIN_PASSWORD
+    echo
+
+    read -r -s -p "PostgreSQL password: " POSTGRES_PASSWORD
+    echo
+
+    JWT_SECRET=$(openssl rand -hex 32)
+
+    export ADMIN_USERNAME ADMIN_PASSWORD POSTGRES_PASSWORD JWT_SECRET
+
+    python3 - <<'PY'
+import os
+from pathlib import Path
+
+path = Path(".env")
+
+values = {
+    "ADMIN_USERNAME": os.environ["ADMIN_USERNAME"],
+    "ADMIN_PASSWORD": os.environ["ADMIN_PASSWORD"],
+    "POSTGRES_PASSWORD": os.environ["POSTGRES_PASSWORD"],
+    "JWT_SECRET": os.environ["JWT_SECRET"],
+}
+
+lines = path.read_text().splitlines()
+
+for key, value in values.items():
+    prefix = key + "="
+    lines = [line for line in lines if not line.startswith(prefix)]
+    lines.append(f"{key}={value}")
+
+path.write_text("\n".join(lines) + "\n")
+path.chmod(0o600)
+PY
+
+fi
+
+chmod 600 .env
+
+ENV_SECONDS=$(( $(date +%s) - ENV_START ))
+
+log "Environment preparation: ${ENV_SECONDS}s"
+
+# --------------------------------------------------
+# 5. CLOUDWATCH LOGGING
+# --------------------------------------------------
+
+CW_START=$(date +%s)
+
+COMPOSE_FILES=(-f docker-compose.yml)
+
+if command -v aws >/dev/null 2>&1 \
+    && aws sts get-caller-identity >/dev/null 2>&1; then
+
+    aws logs create-log-group \
+        --log-group-name "$LOG_GROUP" \
+        --region "$AWS_REGION" 2>/dev/null || true
+
+    cat > docker-compose.cloudwatch.yml <<EOF
+services:
+  api:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: "$AWS_REGION"
+        awslogs-group: "$LOG_GROUP"
+        awslogs-stream: "rag-api"
+        awslogs-create-group: "true"
+
+  worker:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: "$AWS_REGION"
+        awslogs-group: "$LOG_GROUP"
+        awslogs-stream: "rag-worker"
+        awslogs-create-group: "true"
+
+  nginx:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: "$AWS_REGION"
+        awslogs-group: "$LOG_GROUP"
+        awslogs-stream: "rag-nginx"
+        awslogs-create-group: "true"
+EOF
+
+    COMPOSE_FILES+=(-f docker-compose.cloudwatch.yml)
+
+    log "CloudWatch logging configured."
+
+else
+
+    log "WARNING: AWS CLI or IAM permissions unavailable."
+    log "Using Docker local logging."
+
+fi
+
+CW_SECONDS=$(( $(date +%s) - CW_START ))
+
+# --------------------------------------------------
+# 6. BUILD AND START APPLICATION
+# --------------------------------------------------
+
+BUILD_START=$(date +%s)
+
+docker compose "${COMPOSE_FILES[@]}" build
+
+docker compose "${COMPOSE_FILES[@]}" up -d
+
+BUILD_SECONDS=$(( $(date +%s) - BUILD_START ))
+
+log "Build and startup: ${BUILD_SECONDS}s"
+
+# --------------------------------------------------
+# 7. HEALTH CHECK
+# --------------------------------------------------
+
+HEALTH_START=$(date +%s)
+
+HEALTH_OK=false
+
+for attempt in $(seq 1 60); do
+
+    if curl --silent --fail "$HEALTH_URL" \
+        --output /tmp/rag-health.json; then
+
+        HEALTH_OK=true
+        break
+
+    fi
+
+    sleep 5
+
+done
+
+HEALTH_SECONDS=$(( $(date +%s) - HEALTH_START ))
+
+if [[ "$HEALTH_OK" != true ]]; then
+
+    docker compose "${COMPOSE_FILES[@]}" ps
+
+    docker compose "${COMPOSE_FILES[@]}" logs --tail=100
+
+    fail "Application health check failed"
+
+fi
+
+# --------------------------------------------------
+# 8. SAVE TIMING REPORT
+# --------------------------------------------------
+
+TOTAL_SECONDS=$(elapsed)
+
+mkdir -p "$SCRIPT_DIR/outputs"
+
+cat > "$SCRIPT_DIR/outputs/timing_report.txt" <<EOF
+RAG COLD-START DEPLOYMENT REPORT
+
+Date: $(date -Is)
+
+Server preparation: ${SERVER_SECONDS}s
+Git update: ${GIT_SECONDS}s
+Environment preparation: ${ENV_SECONDS}s
+CloudWatch setup: ${CW_SECONDS}s
+Image build and startup: ${BUILD_SECONDS}s
+Health verification: ${HEALTH_SECONDS}s
+
+Total deployment: ${TOTAL_SECONDS}s
+
+Health URL: ${HEALTH_URL}
+
+Result: SUCCESS
+EOF
+
+log "Deployment successful!"
+
+echo
+echo "HEALTH RESPONSE:"
+cat /tmp/rag-health.json
+
+echo
+echo "TIMING REPORT:"
+cat "$SCRIPT_DIR/outputs/timing_report.txt"
+
+echo
+log "Cold-start deployment completed."
+
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+echo "===================================="
+echo "RAG EC2 SERVER INITIAL SETUP"
+echo "===================================="
+
+sudo apt-get update
+
+sudo apt-get upgrade -y
+
+sudo apt-get install -y \
+    git \
+    curl \
+    ca-certificates \
+    openssl \
+    python3 \
+    awscli \
+    docker.io \
+    docker-compose-v2
+
+sudo systemctl enable --now docker
+
+sudo usermod -aG docker "$USER"
+
+echo
+echo "===================================="
+echo "INSTALLED VERSIONS"
+echo "===================================="
+
+docker --version
+docker compose version
+git --version
+aws --version
+
+echo
+echo "SERVER SETUP COMPLETED"
+
+echo "IMPORTANT:"
+echo "Log out of SSH and reconnect."
+echo "Then verify Docker using docker ps."
+
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+AWS_REGION="us-east-1"
+
+THRESHOLD="${1:-10}"
+
+SNS_TOPIC_ARN="${SNS_TOPIC_ARN:-}"
+
+if [[ -z "$SNS_TOPIC_ARN" ]]; then
+    echo "ERROR: SNS_TOPIC_ARN is required."
+    echo "Set it to an existing, email-confirmed SNS topic ARN."
+    exit 1
+fi
+
+echo "Checking AWS identity..."
+
+aws sts get-caller-identity
+
+echo "Creating billing alarm..."
+
+aws cloudwatch put-metric-alarm \
+    --alarm-name "Day5-RAG-Billing-Alarm" \
+    --alarm-description "Estimated AWS billing threshold alert" \
+    --namespace "AWS/Billing" \
+    --metric-name "EstimatedCharges" \
+    --dimensions Name=Currency,Value=USD \
+    --statistic Maximum \
+    --period 21600 \
+    --evaluation-periods 1 \
+    --threshold "$THRESHOLD" \
+    --comparison-operator GreaterThanOrEqualToThreshold \
+    --alarm-actions "$SNS_TOPIC_ARN" \
+    --region "$AWS_REGION"
+
+echo
+echo "Billing alarm command completed."
+echo "Threshold: USD $THRESHOLD"
+echo "Region: $AWS_REGION"
+
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+OUTPUT="${1:-$SCRIPT_DIR/../outputs/manual_timing.txt}"
+
+echo "Enter actual measured time in seconds."
+
+read -r -p "Server ready: " SERVER
+read -r -p "Git update: " GIT
+read -r -p "Images built and stack started: " BUILD
+read -r -p "Health verification: " HEALTH
+read -r -p "Other setup: " OTHER
+
+for value in "$SERVER" "$GIT" "$BUILD" "$HEALTH" "$OTHER"; do
+    [[ "$value" =~ ^[0-9]+$ ]] || {
+        echo "ERROR: Enter whole numbers only."
+        exit 1
+    }
+done
+
+TOTAL=$((SERVER + GIT + BUILD + HEALTH + OTHER))
+
+mkdir -p "$(dirname "$OUTPUT")"
+
+{
+    echo "RAG COLD-START TIMING"
+    echo "Date: $(date -Is)"
+    echo "Server ready: ${SERVER}s"
+    echo "Git update: ${GIT}s"
+    echo "Images built and stack started: ${BUILD}s"
+    echo "Health verification: ${HEALTH}s"
+    echo "Other setup: ${OTHER}s"
+    echo "Total cold-start: ${TOTAL}s"
+
+    if (( TOTAL < 600 )); then
+        echo "Under 10 minutes: YES"
+    else
+        echo "Under 10 minutes: NO"
+    fi
+
+} | tee "$OUTPUT"
+
+echo
+echo "Timing report saved to: $OUTPUT"

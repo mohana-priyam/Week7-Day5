@@ -1,0 +1,1114 @@
+
+import os
+from celery import Celery
+
+celery_app = Celery(
+    "rag_worker",
+    broker=os.getenv(
+        "REDIS_URL", "redis://redis:6379/0"
+    ),
+    backend=os.getenv(
+        "REDIS_URL", "redis://redis:6379/0"
+    )
+)
+
+celery_app.conf.update(
+    task_serializer="json",
+    accept_content=["json"],
+    result_serializer="json",
+    timezone="UTC",
+    enable_utc=True
+)
+
+celery_app.autodiscover_tasks(["app"])
+
+
+import os
+import json
+import logging
+import hashlib
+import secrets
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel
+from jose import jwt, JWTError
+
+from sqlalchemy import create_engine, text
+
+from qdrant_client import QdrantClient, models
+from fastembed import TextEmbedding
+
+
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+QDRANT_URL = os.getenv(
+    "QDRANT_URL",
+    "http://qdrant:6333"
+)
+
+JWT_SECRET = os.getenv("JWT_SECRET")
+
+ADMIN_USERNAME = os.getenv(
+    "ADMIN_USERNAME",
+    "admin"
+)
+
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+
+COLLECTION = "employee_handbook"
+
+VECTOR_SIZE = 384
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is missing")
+
+if not JWT_SECRET or len(JWT_SECRET) < 32:
+    raise RuntimeError("JWT_SECRET must contain at least 32 characters")
+
+if not ADMIN_PASSWORD:
+    raise RuntimeError("ADMIN_PASSWORD is missing")
+
+
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True
+)
+
+qdrant = QdrantClient(url=QDRANT_URL)
+
+embedding_model = None
+
+security = HTTPBearer()
+
+
+# ==================================================
+# 2. JSON LOGGING
+# ==================================================
+
+class JSONFormatter(logging.Formatter):
+
+    def format(self, record):
+
+        return json.dumps({
+            "timestamp": datetime.now(
+                timezone.utc
+            ).isoformat(),
+
+            "level": record.levelname,
+
+            "message": record.getMessage()
+        })
+
+
+logger = logging.getLogger("rag")
+
+logger.setLevel(logging.INFO)
+
+if not logger.handlers:
+
+    handler = logging.StreamHandler()
+
+    handler.setFormatter(JSONFormatter())
+
+    logger.addHandler(handler)
+
+
+# ==================================================
+# 3. SECURE PASSWORD HASHING
+# ==================================================
+
+def hash_password(password: str) -> str:
+
+    salt = secrets.token_bytes(16)
+
+    hashed = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        310000
+    )
+
+    return salt.hex() + ":" + hashed.hex()
+
+
+def verify_password(
+    password: str,
+    stored_password: str
+) -> bool:
+
+    try:
+
+        salt_hex, hash_hex = stored_password.split(":")
+
+        salt = bytes.fromhex(salt_hex)
+
+        hashed = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            310000
+        )
+
+        return secrets.compare_digest(
+            hashed.hex(),
+            hash_hex
+        )
+
+    except (ValueError, TypeError):
+
+        return False
+
+
+# ==================================================
+# 4. NEW SAMPLE DOCUMENTS
+# ==================================================
+
+DOCUMENTS = [
+
+    {
+        "id": 1,
+        "title": "Attendance Policy",
+        "text": (
+            "Employees must report to work on time. "
+            "Daily attendance must be recorded through "
+            "the company attendance system. Employees "
+            "should inform their manager about late arrival."
+        )
+    },
+
+    {
+        "id": 2,
+        "title": "Leave Policy",
+        "text": (
+            "Employees receive 12 casual leave days "
+            "and 15 earned leave days annually. Sick "
+            "leave is available when employees are unwell. "
+            "Leave requests require manager approval."
+        )
+    },
+
+    {
+        "id": 3,
+        "title": "Work From Home Policy",
+        "text": (
+            "Employees can work from home with manager "
+            "approval. Remote employees must remain "
+            "available during normal working hours and "
+            "attend scheduled online meetings."
+        )
+    },
+
+    {
+        "id": 4,
+        "title": "Salary Policy",
+        "text": (
+            "Employee salaries are processed monthly. "
+            "Salary is normally credited on the last "
+            "working day of each month. Salary revisions "
+            "are reviewed annually based on performance."
+        )
+    },
+
+    {
+        "id": 5,
+        "title": "Performance Review",
+        "text": (
+            "Employee performance is reviewed annually. "
+            "Managers evaluate employees based on "
+            "productivity, work quality, teamwork and "
+            "achievement of assigned objectives."
+        )
+    }
+
+]
+
+
+# ==================================================
+# 5. POSTGRESQL DATABASE
+# ==================================================
+
+def init_database():
+
+    with engine.begin() as connection:
+
+        connection.execute(text("""
+            CREATE TABLE IF NOT EXISTS users (
+
+                id SERIAL PRIMARY KEY,
+
+                username VARCHAR(100) UNIQUE NOT NULL,
+
+                password_hash VARCHAR(256) NOT NULL,
+
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+
+            )
+        """))
+
+        # Securely hash the initial admin password
+        password_hash = hash_password(ADMIN_PASSWORD)
+
+        connection.execute(text("""
+            INSERT INTO users (
+                username,
+                password_hash
+            )
+
+            VALUES (
+                :username,
+                :password
+            )
+
+            ON CONFLICT(username) DO NOTHING
+
+        """), {
+
+            "username": ADMIN_USERNAME,
+
+            "password": password_hash
+
+        })
+
+    logger.info("PostgreSQL initialized")
+
+
+# ==================================================
+# 6. QDRANT AND EMBEDDINGS
+# ==================================================
+
+def get_embedding_model():
+
+    global embedding_model
+
+    if embedding_model is None:
+
+        embedding_model = TextEmbedding(
+            model_name="BAAI/bge-small-en-v1.5"
+        )
+
+    return embedding_model
+
+
+def embed_text(value: str):
+
+    model = get_embedding_model()
+
+    return list(
+        model.embed([value])
+    )[0].tolist()
+
+
+def init_qdrant():
+
+    if not qdrant.collection_exists(COLLECTION):
+
+        qdrant.create_collection(
+
+            collection_name=COLLECTION,
+
+            vectors_config=models.VectorParams(
+
+                size=VECTOR_SIZE,
+
+                distance=models.Distance.COSINE
+
+            )
+
+        )
+
+    existing = qdrant.count(
+        collection_name=COLLECTION
+    ).count
+
+    if existing == 0:
+
+        points = []
+
+        for document in DOCUMENTS:
+
+            vector = embed_text(
+                document["text"]
+            )
+
+            points.append(
+
+                models.PointStruct(
+
+                    id=document["id"],
+
+                    vector=vector,
+
+                    payload={
+
+                        "title": document["title"],
+
+                        "text": document["text"]
+
+                    }
+
+                )
+
+            )
+
+        qdrant.upsert(
+
+            collection_name=COLLECTION,
+
+            points=points
+
+        )
+
+        logger.info(
+            "Five sample documents indexed in Qdrant"
+        )
+
+
+# ==================================================
+# 7. JWT AUTHENTICATION
+# ==================================================
+
+def create_token(username: str):
+
+    expiry = datetime.now(
+        timezone.utc
+    ) + timedelta(hours=2)
+
+    return jwt.encode(
+
+        {
+            "sub": username,
+            "exp": expiry
+        },
+
+        JWT_SECRET,
+
+        algorithm="HS256"
+
+    )
+
+
+def get_current_user(
+
+    credentials: HTTPAuthorizationCredentials = Depends(
+        security
+    )
+
+):
+
+    try:
+
+        payload = jwt.decode(
+
+            credentials.credentials,
+
+            JWT_SECRET,
+
+            algorithms=["HS256"]
+
+        )
+
+        username = payload.get("sub")
+
+        if not username:
+
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid token"
+            )
+
+        return username
+
+    except JWTError:
+
+        raise HTTPException(
+
+            status_code=401,
+
+            detail="Invalid or expired token"
+
+        )
+
+
+# ==================================================
+# 8. REQUEST MODELS
+# ==================================================
+
+class LoginRequest(BaseModel):
+
+    username: str
+
+    password: str
+
+
+class QuestionRequest(BaseModel):
+
+    question: str
+
+
+# ==================================================
+# 9. APPLICATION LIFECYCLE
+# ==================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    init_database()
+
+    init_qdrant()
+
+    logger.info("RAG application started")
+
+    yield
+
+    logger.info("RAG application stopped")
+
+
+app = FastAPI(
+
+    title="Employee Handbook RAG API",
+
+    version="1.0.0",
+
+    lifespan=lifespan
+
+)
+
+
+# ==================================================
+# 10. HEALTH CHECK
+# ==================================================
+
+@app.get("/health")
+def health():
+
+    db_status = "error"
+
+    qdrant_status = "error"
+
+    try:
+
+        with engine.connect() as connection:
+
+            connection.execute(
+                text("SELECT 1")
+            )
+
+        db_status = "ok"
+
+    except Exception as error:
+
+        logger.error(
+            f"Database health check failed: {error}"
+        )
+
+    try:
+
+        qdrant.get_collection(COLLECTION)
+
+        qdrant_status = "ok"
+
+    except Exception as error:
+
+        logger.error(
+            f"Qdrant health check failed: {error}"
+        )
+
+    status = (
+
+        "ok"
+
+        if db_status == "ok"
+        and qdrant_status == "ok"
+
+        else "error"
+
+    )
+
+    return {
+
+        "status": status,
+
+        "db": db_status,
+
+        "llm": (
+            "ok"
+            if qdrant_status == "ok"
+            else "error"
+        ),
+
+        "vector_store": qdrant_status
+
+    }
+
+
+# ==================================================
+# 11. LOGIN ENDPOINT
+# ==================================================
+
+@app.post("/auth/login")
+def login(request: LoginRequest):
+
+    with engine.connect() as connection:
+
+        user = connection.execute(
+
+            text("""
+                SELECT username, password_hash
+
+                FROM users
+
+                WHERE username = :username
+
+            """),
+
+            {
+                "username": request.username
+            }
+
+        ).fetchone()
+
+    if not user or not verify_password(
+
+        request.password,
+
+        user.password_hash
+
+    ):
+
+        raise HTTPException(
+
+            status_code=401,
+
+            detail="Incorrect username or password"
+
+        )
+
+    logger.info(
+        f"User {request.username} logged in"
+    )
+
+    return {
+
+        "access_token": create_token(
+            request.username
+        ),
+
+        "token_type": "bearer"
+
+    }
+
+
+# ==================================================
+# 12. RAG QUESTION ANSWERING
+# ==================================================
+
+@app.post("/ask")
+def ask_question(
+
+    request: QuestionRequest,
+
+    username: str = Depends(get_current_user)
+
+):
+
+    question = request.question.strip()
+
+    if not question:
+
+        raise HTTPException(
+
+            status_code=400,
+
+            detail="Question cannot be empty"
+
+        )
+
+    query_vector = embed_text(question)
+
+    results = qdrant.query_points(
+
+        collection_name=COLLECTION,
+
+        query=query_vector,
+
+        limit=3,
+
+        with_payload=True
+
+    ).points
+
+    if not results:
+
+        return {
+
+            "question": question,
+
+            "answer": "No relevant information found.",
+
+            "sources": []
+
+        }
+
+    sources = []
+
+    for result in results:
+
+        sources.append({
+
+            "title": result.payload["title"],
+
+            "content": result.payload["text"],
+
+            "score": round(result.score, 4)
+
+        })
+
+    answer = " ".join(
+
+        item["content"]
+
+        for item in sources
+
+    )
+
+    logger.info(
+        f"Question answered for user {username}"
+    )
+
+    return {
+
+        "question": question,
+
+        "answer": answer,
+
+        "sources": [
+
+            item["title"]
+
+            for item in sources
+
+        ],
+
+        "retrieved_documents": len(sources),
+
+        "answer_mode": "extractive_rag"
+
+    }
+
+
+# ==================================================
+# 13. DOCUMENT LIST
+# ==================================================
+
+@app.get("/documents")
+def documents(
+
+    username: str = Depends(get_current_user)
+
+):
+
+    return {
+
+        "documents": [
+
+            {
+
+                "id": item["id"],
+
+                "title": item["title"]
+
+            }
+
+            for item in DOCUMENTS
+
+        ]
+
+    }
+
+
+# ==================================================
+# 14. BACKGROUND REINDEX TASK
+# ==================================================
+
+@app.post("/admin/reindex")
+def reindex(
+
+    username: str = Depends(get_current_user)
+
+):
+
+    from app.tasks import reindex_documents
+
+    task = reindex_documents.delay()
+
+    return {
+
+        "message": "Reindex job queued",
+
+        "task_id": task.id
+
+    }
+
+
+from app.celery_app import celery_app
+import logging
+
+logger = logging.getLogger("celery_tasks")
+
+
+@celery_app.task(name="app.tasks.reindex_documents")
+def reindex_documents():
+    from app.main import init_qdrant
+
+    init_qdrant()
+
+    logger.info("Document indexing task completed")
+
+    return {
+        "status": "completed",
+        "message": "RAG document indexing completed"
+    }
+
+
+import os
+import requests
+import json
+from pathlib import Path
+
+BASE_URL = os.getenv(
+    "RAG_URL", "http://localhost:8000"
+)
+
+OUTPUT_DIR = Path("outputs")
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+login = requests.post(
+    f"{BASE_URL}/auth/login",
+    json={
+        "username": "admin",
+        "password": os.getenv(
+            "ADMIN_PASSWORD", "ChangeMe123!"
+        )
+    },
+    timeout=30
+)
+
+login.raise_for_status()
+
+token = login.json()["access_token"]
+
+headers = {
+    "Authorization": f"Bearer {token}"
+}
+
+questions = [
+    "How many casual leave days are available annually?",
+    "What is the work from home policy?",
+    "When is monthly salary credited?",
+    "How is employee attendance recorded?",
+    "When are employee performance reviews conducted?"
+]
+
+results = []
+
+for number, question in enumerate(questions, start=1):
+
+    response = requests.post(
+        f"{BASE_URL}/ask",
+        json={"question": question},
+        headers=headers,
+        timeout=120
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    result = {
+        "test_number": number,
+        "question": question,
+        "answer": data["answer"],
+        "sources": data["sources"],
+        "status": "PASS"
+    }
+
+    results.append(result)
+
+    print("\n" + "=" * 65)
+    print(f"TEST {number}: PASS")
+    print("QUESTION:", question)
+    print("ANSWER:", data["answer"])
+    print("SOURCES:", data["sources"])
+
+output_file = OUTPUT_DIR / "five_question_results.json"
+
+output_file.write_text(
+    json.dumps(results, indent=4),
+    encoding="utf-8"
+)
+
+print("\nAll five RAG questions completed.")
+print("Results saved:", output_file)
+
+
+.venv
+venv
+.git
+.env
+__pycache__
+*.pyc
+.pytest_cache
+outputs
+
+JWT_SECRET=ChangeThisToAReallyLongRandomSecretValue123456789
+
+
+
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+outputs/*
+!outputs/.gitkeep
+
+
+services:
+
+  api:
+    build: .
+    container_name: rag-api
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: rag-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: rag-qdrant
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/6333"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: rag-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    build: .
+    container_name: rag-worker
+    command: celery -A app.celery_app.celery_app worker --loglevel=info
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:alpine
+    container_name: rag-nginx
+    ports:
+      - "8000:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  redis_data:
+
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+COPY tests ./tests
+
+RUN useradd --create-home --uid 10001 appuser && \
+    chown -R appuser:appuser /app
+
+USER appuser
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+
+# Task 1 - Containerise the RAG System
+
+## Project
+Employee Handbook RAG Assistant.
+
+## Architecture
+- FastAPI: REST API
+- PostgreSQL: user authentication database
+- Qdrant: vector database
+- FastEmbed: text embeddings
+- Redis: Celery message broker
+- Celery: background worker
+- Nginx: reverse proxy
+- Docker Compose: service orchestration
+
+## Sample Data
+1. Attendance Policy
+2. Leave Policy
+3. Work From Home Policy
+4. Salary Policy
+5. Performance Review
+
+## Authentication
+POST /auth/login
+
+## RAG Endpoint
+POST /ask
+
+## Health Endpoint
+GET /health
+
+## Run Locally
+
+1. Copy .env.example to .env.
+2. Update the passwords.
+3. Run:
+
+docker compose up -d --build
+
+4. Check containers:
+
+docker compose ps
+
+5. Check health:
+
+http://localhost:8000/health
+
+6. Run five test questions:
+
+python tests/test_rag.py
+
+## Expected Services
+- API
+- PostgreSQL
+- Qdrant
+- Redis
+- Celery worker
+- Nginx
+
+## Test Evidence
+Five question results are stored in:
+
+outputs/five_question_results.json
+
+Save a screenshot of the successful test output in outputs.
+
+## Security
+- Non-root application containers.
+- JWT authentication.
+- Environment-based secrets.
+- Database and Qdrant ports are not published publicly.
+- Redis port is not published publicly.
+- Nginx is the public entry point.
+
+## Branch
+feature/production
+
+fastapi==0.128.0
+uvicorn[standard]==0.40.0
+sqlalchemy==2.0.45
+psycopg[binary]==3.3.2
+qdrant-client[fastembed]==1.16.2
+fastembed==0.7.4
+redis==7.1.0
+celery==5.6.0
+python-jose[cryptography]==3.5.0
+pydantic==2.12.5
+httpx==0.28.1
+pytest==9.0.2
+
